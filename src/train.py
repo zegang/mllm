@@ -1,9 +1,10 @@
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
-from transformers import GPT2Tokenizer
+from transformers import GPT2Tokenizer, get_cosine_schedule_with_warmup
 import os
 import json
+import random
 
 # Import project modules
 from models.model import MultiModalLLM
@@ -17,7 +18,7 @@ def train():
     n_heads = 8
     n_layers = 6
     batch_size = 2
-    epochs = 10
+    epochs = 100  # Set a high ceiling, Early Stopping will handle the rest
     max_frames = 4
     lr = 1e-4
     max_context_length = 512
@@ -39,7 +40,8 @@ def train():
         vocab_size=vocab_size,
         max_context_length=max_context_length,
         temperature=0.7,
-        top_p=0.9
+        top_p=0.9,
+        lr=lr
     )
 
     # 3. Local Data Preparation
@@ -48,6 +50,12 @@ def train():
         raise FileNotFoundError(f"Annotation file not found: {annotation_path}")
     with open(annotation_path, "r") as f:
         data_list = [json.loads(line) for line in f]
+    
+    # Split into Train and Validation sets (80/20)
+    random.shuffle(data_list)
+    split_idx = int(0.8 * len(data_list))
+    train_data_list = data_list[:split_idx]
+    val_data_list = data_list[split_idx:] if len(data_list) > 1 else data_list
 
     # 4. Custom Collate Function
     # Necessary because text sequences in a batch have different lengths.
@@ -72,19 +80,22 @@ def train():
         return padded_tokens, torch.stack(images_list), torch.stack(processed_videos)
 
     # 5. Initialize Data Objects
-    dataset = MultiModalDataset(
-        data_list, 
+    train_dataset = MultiModalDataset(
+        train_data_list, 
         tokenizer, 
         max_frames=max_frames,
         max_context_length=max_context_length
     )
     
-    dataloader = DataLoader(
-        dataset, 
+    train_loader = DataLoader(
+        train_dataset, 
         batch_size=batch_size, 
         shuffle=True, 
         collate_fn=collate_fn
     )
+
+    val_dataset = MultiModalDataset(val_data_list, tokenizer, max_frames=max_frames, max_context_length=max_context_length)
+    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, collate_fn=collate_fn)
 
     # 6. Model, Optimizer, and Loss
     model = MultiModalLLM(
@@ -97,6 +108,16 @@ def train():
     ).to(device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+
+    # 6.1 Learning Rate Scheduler
+    num_training_steps = epochs * len(train_loader)
+    num_warmup_steps = int(0.1 * num_training_steps)  # 10% of total steps for warmup
+    scheduler = get_cosine_schedule_with_warmup(
+        optimizer,
+        num_warmup_steps=num_warmup_steps,
+        num_training_steps=num_training_steps
+    )
+
     # ignore_index ensures we don't calculate loss on padding tokens
     criterion = nn.CrossEntropyLoss(ignore_index=tokenizer.pad_token_id)
 
@@ -104,9 +125,14 @@ def train():
     print(f"Beginning training on: {device}")
     model.train()
 
+    best_val_loss = float('inf')
+    patience = 5
+    epochs_without_improvement = 0
+
     for epoch in range(epochs):
+        model.train()
         total_loss = 0
-        for tokens, images, videos in dataloader:
+        for tokens, images, videos in train_loader:
             tokens = tokens.to(device)
             images = images.to(device)
             # Only move videos to device if they exist
@@ -134,16 +160,42 @@ def train():
             
             loss.backward()
             optimizer.step()
+            scheduler.step()
             total_loss += loss.item()
             
-        print(f"Epoch {epoch+1}/{epochs} | Loss: {total_loss/len(dataloader):.4f}")
+        # Validation Loop
+        model.eval()
+        val_loss = 0
+        with torch.no_grad():
+            for tokens, images, videos in val_loader:
+                tokens, images, videos = tokens.to(device), images.to(device), videos.to(device)
+                logits = model(tokens, images=images, videos=videos)
+                num_visual_tokens = 1 + max_frames
+                text_logits = logits[:, num_visual_tokens - 1 : num_visual_tokens + tokens.size(1) - 1, :]
+                target_tokens = tokens[:, :text_logits.size(1)]
+                loss = criterion(text_logits.reshape(-1, vocab_size), target_tokens.reshape(-1))
+                val_loss += loss.item()
 
-    # 8. Save the final weights
-    os.makedirs("trained", exist_ok=True)
-    torch.save(model.state_dict(), "trained/mllm_weights.pth")
-    model_config.save("trained/config.json")
-        
-    print("Training complete. Weights and config saved to trained/")
+        avg_train_loss = total_loss / len(train_loader)
+        avg_val_loss = val_loss / len(val_loader)
+        current_lr = scheduler.get_last_lr()[0]
+        print(f"Epoch {epoch+1}/{epochs} | Train Loss: {avg_train_loss:.4f} | Val Loss: {avg_val_loss:.4f} | LR: {current_lr:.2e}")
+
+        # Early Stopping & Checkpointing
+        if avg_val_loss < best_val_loss:
+            best_val_loss = avg_val_loss
+            epochs_without_improvement = 0
+            torch.save(model.state_dict(), "trained/mllm_weights.pth")
+            model_config.save("trained/config.json")
+            print(f"  --> Best model saved with Val Loss: {best_val_loss:.4f}")
+        else:
+            epochs_without_improvement += 1
+            if epochs_without_improvement >= patience:
+                print(f"Early stopping triggered after {epoch+1} epochs.")
+                break
+
+    print("Training complete.")
 
 if __name__ == "__main__":
+    os.makedirs("trained", exist_ok=True)
     train()

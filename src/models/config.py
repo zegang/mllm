@@ -11,6 +11,7 @@ class MLLMConfig(BaseModel):
     max_context_length: int = Field(512, gt=0, description="Maximum sequence length (visual + text)")
     temperature: float = Field(0.7, gt=0, description="Sampling temperature")
     top_p: float = Field(0.9, gt=0, le=1.0, description="Nucleus sampling threshold")
+    lr: float = Field(None, description="Training learning rate (Metadata)")
 
     @field_validator("llm_dim")
     @classmethod

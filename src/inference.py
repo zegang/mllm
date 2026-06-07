@@ -107,6 +107,7 @@ def main():
         # Sampling Parameters
         temperature = config.temperature
         top_p = config.top_p
+        repetition_penalty = 1.2
 
         print("Generating...", end="", flush=True)
 
@@ -130,6 +131,14 @@ def main():
                 
                 # 1. Take the logits of the last token and apply temperature
                 next_token_logits = logits[:, -1, :] / temperature
+
+                # 1.1 Apply Repetition Penalty
+                # We penalize tokens that have already appeared in the sequence
+                for token_id in set(torch.cat(generated_ids, dim=1)[0].tolist()):
+                    if next_token_logits[0, token_id] > 0:
+                        next_token_logits[0, token_id] /= repetition_penalty
+                    else:
+                        next_token_logits[0, token_id] *= repetition_penalty
 
                 # 2. Top-P (Nucleus) Sampling
                 sorted_logits, sorted_indices = torch.sort(next_token_logits, descending=True)
