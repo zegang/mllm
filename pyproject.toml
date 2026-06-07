@@ -1,0 +1,27 @@
+[project]
+name = "mllm"
+version = "0.1.0"
+description = "From-Zero MultiModal LLM"
+authors = [
+    { name = "Zegang Luo", email = "zegang.luo@qq.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "torch",
+    "torchvision",
+    "opencv-python",
+    "pillow",
+    "transformers",
+    "pydantic",
+    "pymupdf",
+]
+
+[tool.uv]
+index-strategy = "unsafe-best-match"
+
+[[tool.uv.index]]
+url = "https://download.pytorch.org/whl/rocm7.2"
+default = true
+
+[[tool.uv.index]]
+url = "https://pypi.org/simple"
